@@ -8,6 +8,7 @@ import json
 import queue
 import threading
 import time
+import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
 
@@ -23,6 +24,7 @@ PORT = 22
 RECONNECT_CHECK_SECONDS = 2   # how often to check the connection
 KEEPALIVE_SECONDS = 5         # SSH keepalive interval
 CONNECT_TIMEOUT_SECONDS = 5
+STOP_GRACE_SECONDS = 1        # after Ctrl+C, wait this long before force-closing
 
 BUTTONS_FILE = Path(__file__).with_name("buttons.json")
 DEFAULT_BUTTONS = [
@@ -42,6 +44,9 @@ class DroneSSH:
         self._last_error = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._run_lock = threading.Lock()  # separate from _lock so Stop never waits on a connect
+        self._running = set()   # channels of commands currently running
+        self._stopped = set()   # channels the user asked to stop
         threading.Thread(target=self._watchdog, daemon=True).start()
 
     def is_connected(self):
@@ -95,23 +100,67 @@ class DroneSSH:
                 self._connect()
             self._stop.wait(RECONNECT_CHECK_SECONDS)
 
-    def run(self, command):
-        """Run a command, streaming output to the log. Runs in a worker thread."""
+    def _start(self, command):
+        """Open a channel and start the command. Retries once, but only if the
+        command never started, so a command is never run twice."""
         for attempt in range(2):
             if not self._connect():
-                return
+                return None
             try:
-                _, stdout, _ = self._client.exec_command(command, get_pty=True)
-                for line in iter(stdout.readline, ""):
-                    self._on_log(line)
-                code = stdout.channel.recv_exit_status()
-                self._on_log(f"[exit code {code}]\n\n")
-                return
+                chan = self._client.get_transport().open_session()
+                chan.get_pty()  # a terminal, so Ctrl+C (Stop) reaches the command
+                chan.exec_command(command)
+                return chan
             except Exception as e:
-                self._on_log(f"[error: {e}]\n")
+                self._on_log(f"[error starting command: {e}]\n")
                 if attempt == 0:
                     self._on_log("[retrying after reconnect...]\n")
                     time.sleep(1)
+        return None
+
+    def run(self, command):
+        """Run a command, streaming output to the log. Runs in a worker thread."""
+        chan = self._start(command)
+        if chan is None:
+            reason = "could not start it" if self.is_connected() else "not connected to the drone"
+            self._on_log(f"[error: {reason}, command was not run]\n\n")
+            return
+        with self._run_lock:
+            self._running.add(chan)
+        try:
+            out = chan.makefile("rb")
+            for line in iter(out.readline, b""):
+                self._on_log(line.decode("utf-8", errors="replace").replace("\r\n", "\n"))
+            code = chan.recv_exit_status()
+            if chan in self._stopped:
+                self._on_log("[stopped]\n\n")
+            else:
+                self._on_log(f"[exit code {code}]\n\n")
+        except Exception as e:
+            if chan in self._stopped:
+                self._on_log("[stopped]\n\n")
+            else:
+                self._on_log(f"[error: {e} (command was not re-run)]\n\n")
+        finally:
+            with self._run_lock:
+                self._running.discard(chan)
+                self._stopped.discard(chan)
+            chan.close()
+
+    def running_count(self):
+        return len(self._running)
+
+    def stop_all(self):
+        """Send Ctrl+C to every running command; force-close any that ignore it."""
+        with self._run_lock:
+            chans = list(self._running)
+            self._stopped.update(chans)
+        for chan in chans:
+            try:
+                chan.send(b"\x03")
+            except Exception:
+                pass
+            threading.Timer(STOP_GRACE_SECONDS, chan.close).start()
 
     def close(self):
         self._stop.set()
@@ -174,7 +223,7 @@ class DroneGUI:
         section.pack(fill="x", padx=20, pady=(8, 0))
         ctk.CTkLabel(section, text="COMMANDS", text_color="gray60",
                      font=ctk.CTkFont(size=12, weight="bold")).pack(side="left")
-        ctk.CTkLabel(section, text="right-click a command to delete it", text_color="gray45",
+        ctk.CTkLabel(section, text="right-click a command to edit or delete it", text_color="gray45",
                      font=ctk.CTkFont(size=12)).pack(side="right")
 
         self.button_frame = ctk.CTkFrame(root, fg_color="transparent")
@@ -192,11 +241,38 @@ class DroneGUI:
                       border_width=1, border_color="gray40", text_color=("gray20", "gray80"),
                       hover_color=("gray80", "gray25"),
                       command=lambda: self.output.delete("1.0", "end")).pack(side="right")
+        # Stop button: only shown while a command is running
+        self.stop_btn = ctk.CTkButton(out_bar, text="■  Stop", width=80, height=26,
+                                      fg_color="#da3633", hover_color="#b62324",
+                                      font=ctk.CTkFont(size=13, weight="bold"),
+                                      command=self.stop_commands)
+        self.stop_visible = False
+
+        # Command bar (packed before the output box so it never gets squeezed out)
+        cmd_bar = ctk.CTkFrame(out_card, fg_color="#0d1117", corner_radius=8)
+        cmd_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 12))
+        ctk.CTkLabel(cmd_bar, text="$", text_color="#58a6ff", width=20,
+                     font=ctk.CTkFont(family="Consolas", size=15, weight="bold")
+                     ).pack(side="left", padx=(12, 0))
+        self.cmd_entry = ctk.CTkEntry(cmd_bar, height=38, border_width=0,
+                                      fg_color="#0d1117", text_color="#c9d1d9",
+                                      placeholder_text="Type a command and press Enter "
+                                                       "(↑/↓ for history)",
+                                      font=ctk.CTkFont(family="Consolas", size=13))
+        self.cmd_entry.pack(side="left", fill="x", expand=True, padx=4, pady=4)
+        ctk.CTkButton(cmd_bar, text="Run", width=70, height=30,
+                      font=ctk.CTkFont(size=13, weight="bold"),
+                      command=self.run_typed_command).pack(side="right", padx=(0, 6))
+        self.cmd_entry.bind("<Return>", lambda e: self.run_typed_command())
+        self.cmd_entry.bind("<Up>", lambda e: self.browse_history(-1))
+        self.cmd_entry.bind("<Down>", lambda e: self.browse_history(1))
+        self.history = []
+        self.history_pos = 0
 
         self.output = ctk.CTkTextbox(out_card, corner_radius=8, fg_color="#0d1117",
                                      text_color="#c9d1d9", wrap="word",
                                      font=ctk.CTkFont(family="Consolas", size=13))
-        self.output.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self.output.pack(fill="both", expand=True, padx=12, pady=(0, 8))
         self.output.tag_config("cmd", foreground="#58a6ff")
         self.output.tag_config("ok", foreground="#3fb950")
         self.output.tag_config("err", foreground="#f85149")
@@ -209,6 +285,7 @@ class DroneGUI:
             on_log=lambda t: self.events.put(("log", t)),
         )
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.bind("<Escape>", lambda e: self.stop_commands())
         self.process_events()
 
     # --- UI updates (main thread only) ---
@@ -241,6 +318,13 @@ class DroneGUI:
                     self.output.see("end")
         except queue.Empty:
             pass
+        running = self.ssh.running_count() > 0
+        if running != self.stop_visible:
+            self.stop_visible = running
+            if running:
+                self.stop_btn.pack(side="right", padx=(0, 8))
+            else:
+                self.stop_btn.pack_forget()
         self.root.after(100, self.process_events)
 
     def render_buttons(self):
@@ -256,23 +340,65 @@ class DroneGUI:
                                 command=lambda b=b: self.run_button(b))
             btn.grid(row=i // self.COLUMNS, column=i % self.COLUMNS,
                      sticky="ew", padx=4, pady=4)
-            btn.bind("<Button-3>", lambda e, i=i: self.delete_button(i))
+            btn.bind("<Button-3>", lambda e, i=i: self.show_button_menu(e, i))
         for c in range(self.COLUMNS):
             self.button_frame.columnconfigure(c, weight=1, uniform="cmd")
 
     # --- Actions ---
+    def run_command(self, command, label=None):
+        suffix = f"   # {label}" if label else ""
+        self.events.put(("log", f"$ {command}{suffix}\n"))
+        threading.Thread(target=self.ssh.run, args=(command,), daemon=True).start()
+
     def run_button(self, b):
-        self.events.put(("log", f"$ {b['command']}   # {b['title']}\n"))
-        threading.Thread(target=self.ssh.run, args=(b["command"],), daemon=True).start()
+        self.run_command(b["command"], b["title"])
+
+    def stop_commands(self):
+        if self.ssh.running_count():
+            self.events.put(("log", "[stopping...]\n"))
+            self.ssh.stop_all()
+
+    def show_button_menu(self, event, index):
+        menu = tk.Menu(self.root, tearoff=0, bg="#2b2b2b", fg="#e6e6e6",
+                       activebackground="#1f6aa5", activeforeground="white",
+                       font=("Segoe UI", 11), bd=0)
+        menu.add_command(label="  Edit…", command=lambda: self.button_dialog(index))
+        menu.add_command(label="  Delete", command=lambda: self.delete_button(index))
+        menu.tk_popup(event.x_root, event.y_root)
+        menu.grab_release()
+
+    def run_typed_command(self):
+        command = self.cmd_entry.get().strip()
+        if not command:
+            return
+        if not self.history or self.history[-1] != command:
+            self.history.append(command)
+        self.history_pos = len(self.history)
+        self.cmd_entry.delete(0, "end")
+        self.run_command(command)
+
+    def browse_history(self, step):
+        if not self.history:
+            return "break"
+        self.history_pos = max(0, min(len(self.history), self.history_pos + step))
+        self.cmd_entry.delete(0, "end")
+        if self.history_pos < len(self.history):
+            self.cmd_entry.insert(0, self.history[self.history_pos])
+        return "break"
 
     def add_button_dialog(self):
+        self.button_dialog()
+
+    def button_dialog(self, index=None):
+        """Add a new button, or edit the button at `index`."""
+        editing = index is not None
         win = ctk.CTkToplevel(self.root)
-        win.title("Add Command")
+        win.title("Edit Command" if editing else "Add Command")
         win.geometry("440x270")
         win.resizable(False, False)
         win.transient(self.root)
 
-        ctk.CTkLabel(win, text="New command button",
+        ctk.CTkLabel(win, text="Edit command button" if editing else "New command button",
                      font=ctk.CTkFont(size=17, weight="bold")).pack(anchor="w", padx=20,
                                                                     pady=(18, 10))
         ctk.CTkLabel(win, text="Button title", text_color="gray60").pack(anchor="w", padx=20)
@@ -282,6 +408,9 @@ class DroneGUI:
         cmd_entry = ctk.CTkEntry(win, placeholder_text="e.g. hostname", height=34,
                                  font=ctk.CTkFont(family="Consolas", size=13))
         cmd_entry.pack(fill="x", padx=20, pady=(2, 14))
+        if editing:
+            title_entry.insert(0, self.buttons[index]["title"])
+            cmd_entry.insert(0, self.buttons[index]["command"])
 
         def save():
             title = title_entry.get().strip()
@@ -290,7 +419,10 @@ class DroneGUI:
                 messagebox.showwarning("Missing info", "Enter both a title and a command.",
                                        parent=win)
                 return
-            self.buttons.append({"title": title, "command": command})
+            if editing:
+                self.buttons[index] = {"title": title, "command": command}
+            else:
+                self.buttons.append({"title": title, "command": command})
             save_buttons(self.buttons)
             self.render_buttons()
             win.destroy()
